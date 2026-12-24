@@ -1,0 +1,96 @@
+{
+ "title": "Stress across the layers in the MacNeal–Harder solid patch",
+ "kind": "benchmark",
+ "source": "MacNeal and Harder, 'A proposed standard set of problems to test finite element accuracy', Finite Elements in Analysis and Design 1 (1985) 3–20: Fig. 3 (p. 6) geometry, Table 2(c) (p. 10) boundary displacements and the uniform stress σ_x = σ_y = σ_z = 2000, τ = 400; the normal stress on a plane of normal n is Cauchy's n · σ · n",
+ "quantities": [
+  {
+   "id": "along_z",
+   "quantity": "largest tension across layers stacked along Z: σ_z",
+   "measure": {
+    "command": "results.contour",
+    "params": {
+     "step": "Patch",
+     "field": "stress_across_layers",
+     "direction": [
+      0,
+      0,
+      1
+     ]
+    },
+    "pointer": "/contour/tension/value"
+   },
+   "value": 2000.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "a patch test is passed exactly: the tolerance only admits rounding"
+  },
+  {
+   "id": "along_diagonal",
+   "quantity": "across layers stacked along (1, 1, 1): σ + 2τ, the largest principal stress",
+   "measure": {
+    "command": "results.contour",
+    "params": {
+     "step": "Patch",
+     "field": "stress_across_layers",
+     "direction": [
+      1,
+      1,
+      1
+     ]
+    },
+    "pointer": "/contour/tension/value"
+   },
+   "value": 2800.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "a patch test is passed exactly: the tolerance only admits rounding"
+  },
+  {
+   "id": "along_face_diagonal",
+   "quantity": "across layers stacked along (1, −1, 0): σ − τ",
+   "measure": {
+    "command": "results.contour",
+    "params": {
+     "step": "Patch",
+     "field": "stress_across_layers",
+     "direction": [
+      1,
+      -1,
+      0
+     ]
+    },
+    "pointer": "/contour/tension/value"
+   },
+   "value": 1600.0,
+   "tolerance": {
+    "relative": 1e-09
+   },
+   "reason": "a patch test is passed exactly: the tolerance only admits rounding"
+  },
+  {
+   "id": "margin",
+   "quantity": "margin to an allowable of 3000, stacked along (1, 1, 1)",
+   "measure": {
+    "command": "results.contour",
+    "params": {
+     "step": "Patch",
+     "field": "stress_across_layers",
+     "direction": [
+      1,
+      1,
+      1
+     ],
+     "allowable": 3000
+    },
+    "pointer": "/contour/tension/margin"
+   },
+   "value": 200.0,
+   "tolerance": {
+    "relative": 1e-08
+   },
+   "reason": "the allowable less the exact tension: the tolerance only admits rounding, larger here by the 14 the difference is smaller than the tension"
+  }
+ ]
+}
