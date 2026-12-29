@@ -22,8 +22,10 @@
 
 use std::fmt::Write;
 
+use fieldcraft_model::units::{Quantity, Unit};
 use fieldcraft_model::{ElementKind, Model};
 
+use crate::external::Frame;
 use crate::{Error, Result};
 
 /// The VTK cell type id of an element kind ("VTK File Formats", cell types).
@@ -106,50 +108,138 @@ pub fn write_vtu_in(model: &Model, fields: &[Field], field_data: &[(&str, f64)],
         }
     }
     let index = |label: u32| nodes.binary_search(&label).map_err(|_| Error::Invalid(format!("an element uses missing node {label}")));
-    let mut connectivity: Vec<i64> = Vec::new();
-    let mut offsets: Vec<i64> = Vec::with_capacity(elements.len());
-    let mut types: Vec<u8> = Vec::with_capacity(elements.len());
+    let mut cells = Cells::with_capacity(elements.len());
     for e in model.elements().values() {
         for &label in &e.nodes {
-            connectivity.push(index(label)? as i64);
+            cells.connectivity.push(index(label)? as i64);
         }
-        offsets.push(connectivity.len() as i64);
-        types.push(cell_type(e.kind));
+        cells.close(cell_type(e.kind));
     }
 
+    let node_labels: Vec<f64> = nodes.iter().map(|&l| f64::from(l)).collect();
+    let element_labels: Vec<f64> = elements.iter().map(|&l| f64::from(l)).collect();
+    let xyz: Vec<f64> = model.nodes().values().flat_map(|n| n.xyz).collect();
+    let point_data = labelled("node_label", &node_labels, fields, Location::Point);
+    let cell_data = labelled("element_label", &element_labels, fields, Location::Cell);
+    Ok(unstructured(&xyz, &cells, &point_data, &cell_data, field_data, encoding, units))
+}
+
+/// The labels of the points or cells, then the fields at them.
+fn labelled<'a>(name: &'a str, labels: &'a [f64], fields: &'a [Field], location: Location) -> Vec<Array<'a>> {
+    let mut out = vec![Array { name, kind: Kind::Int32, components: 1, tuples: None, values: Values::F64(labels) }];
+    out.extend(fields.iter().filter(|f| f.location == location).map(|f| Array {
+        name: &f.name,
+        kind: if f.integer { Kind::Int32 } else { Kind::Float64 },
+        components: f.components,
+        tuples: None,
+        values: Values::F64(&f.values),
+    }));
+    out
+}
+
+/// The cells of an unstructured grid as its three arrays.
+struct Cells {
+    connectivity: Vec<i64>,
+    offsets: Vec<i64>,
+    types: Vec<u8>,
+}
+
+impl Cells {
+    fn with_capacity(cells: usize) -> Self {
+        Cells { connectivity: Vec::new(), offsets: Vec::with_capacity(cells), types: Vec::with_capacity(cells) }
+    }
+
+    /// End a cell of VTK type `kind` at the connectivity's end.
+    fn close(&mut self, kind: u8) {
+        self.offsets.push(self.connectivity.len() as i64);
+        self.types.push(kind);
+    }
+}
+
+/// An unstructured grid of points `xyz` as a `.vtu` document. The arrays fit their counts.
+fn unstructured(
+    xyz: &[f64],
+    cells: &Cells,
+    point_data: &[Array<'_>],
+    cell_data: &[Array<'_>],
+    field_data: &[(&str, f64)],
+    encoding: Encoding,
+    units: &[(String, String)],
+) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\"?>\n");
     units_comment(&mut out, units);
     out.push_str("<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" byte_order=\"LittleEndian\" header_type=\"UInt64\">\n");
     out.push_str("  <UnstructuredGrid>\n");
     write_field_data(&mut out, field_data, encoding);
-    let _ = writeln!(out, "    <Piece NumberOfPoints=\"{}\" NumberOfCells=\"{}\">", nodes.len(), elements.len());
-    let node_labels: Vec<f64> = nodes.iter().map(|&l| f64::from(l)).collect();
-    let element_labels: Vec<f64> = elements.iter().map(|&l| f64::from(l)).collect();
-    for (tag, location, label_name, labels) in
-        [("PointData", Location::Point, "node_label", &node_labels), ("CellData", Location::Cell, "element_label", &element_labels)]
-    {
+    let _ = writeln!(out, "    <Piece NumberOfPoints=\"{}\" NumberOfCells=\"{}\">", xyz.len() / 3, cells.types.len());
+    for (tag, arrays) in [("PointData", point_data), ("CellData", cell_data)] {
         let _ = writeln!(out, "      <{tag}>");
-        Array { name: label_name, kind: Kind::Int32, components: 1, tuples: None, values: Values::F64(labels) }.write(&mut out, encoding, 8);
-        for f in fields.iter().filter(|f| f.location == location) {
-            let kind = if f.integer { Kind::Int32 } else { Kind::Float64 };
-            Array { name: &f.name, kind, components: f.components, tuples: None, values: Values::F64(&f.values) }.write(&mut out, encoding, 8);
-        }
+        arrays.iter().for_each(|a| a.write(&mut out, encoding, 8));
         let _ = writeln!(out, "      </{tag}>");
     }
     out.push_str("      <Points>\n");
-    let xyz: Vec<f64> = model.nodes().values().flat_map(|n| n.xyz).collect();
-    Array { name: "Points", kind: Kind::Float64, components: 3, tuples: None, values: Values::F64(&xyz) }.write(&mut out, encoding, 8);
+    Array { name: "Points", kind: Kind::Float64, components: 3, tuples: None, values: Values::F64(xyz) }.write(&mut out, encoding, 8);
     out.push_str("      </Points>\n");
     out.push_str("      <Cells>\n");
-    Array { name: "connectivity", kind: Kind::Int64, components: 1, tuples: None, values: Values::I64(&connectivity) }.write(&mut out, encoding, 8);
-    Array { name: "offsets", kind: Kind::Int64, components: 1, tuples: None, values: Values::I64(&offsets) }.write(&mut out, encoding, 8);
-    Array { name: "types", kind: Kind::UInt8, components: 1, tuples: None, values: Values::U8(&types) }.write(&mut out, encoding, 8);
+    for (name, kind, values) in [
+        ("connectivity", Kind::Int64, Values::I64(&cells.connectivity)),
+        ("offsets", Kind::Int64, Values::I64(&cells.offsets)),
+        ("types", Kind::UInt8, Values::U8(&cells.types)),
+    ] {
+        Array { name, kind, components: 1, tuples: None, values }.write(&mut out, encoding, 8);
+    }
     out.push_str("      </Cells>\n");
     out.push_str("    </Piece>\n");
     out.push_str("  </UnstructuredGrid>\n");
     out.push_str("</VTKFile>\n");
-    Ok(out)
+    out
+}
+
+/// An imported result frame as a `.vtu` document: its own points (coincident ones stay separate),
+/// cells and arrays, each array where it was, in the frame's order and with its own values.
+/// Coordinates are written in the unit the frame was imported in (metres when it names none), so
+/// that importing the document in that unit gives the frame back; every array is written as
+/// `Float64`. The frame's time is the field data `TimeValue`. Refused when the arrays would take
+/// more than `most` bytes, before the document is built.
+pub fn write_frame(frame: &Frame, encoding: Encoding, most: u64) -> Result<String> {
+    frame.check()?;
+    let xyz: Vec<f64> = match &frame.displacement_unit {
+        None => frame.grid.points.iter().flatten().copied().collect(),
+        Some(unit) => {
+            let express = |x: &f64| Quantity::Length.express(*x, unit).map_err(|e| Error::Invalid(e.to_string()));
+            frame.grid.points.iter().flatten().map(express).collect::<Result<_>>()?
+        }
+    };
+    let mut cells = Cells::with_capacity(frame.grid.cells.len());
+    for c in &frame.grid.cells {
+        cells.connectivity.extend(c.points.iter().map(|p| i64::from(*p)));
+        cells.close(c.vtk_type);
+    }
+    let point_data: Vec<Array<'_>> = frame.point_data.iter().map(|(n, f)| array_of(n, f)).collect();
+    let cell_data: Vec<Array<'_>> = frame.cell_data.iter().map(|(n, f)| array_of(n, f)).collect();
+    // Arrays that each stay under an equal share of `most` stay under it together.
+    let share = most / (point_data.len() + cell_data.len() + 4) as u64;
+    let bytes = [Values::F64(&xyz), Values::I64(&cells.connectivity), Values::I64(&cells.offsets), Values::U8(&cells.types)]
+        .into_iter()
+        .map(|values| Array { name: "", kind: Kind::Float64, components: 1, tuples: None, values }.text_len(encoding, share))
+        .chain(point_data.iter().chain(&cell_data).map(|a| a.text_len(encoding, share)))
+        .fold(0u64, u64::saturating_add);
+    if bytes > most {
+        return Err(Error::Limit(format!("the frame's file would take more than {most} bytes")));
+    }
+    let unit = frame.displacement_unit.as_ref().map_or("m", Unit::symbol).to_string();
+    let units = [("Points".to_string(), unit)];
+    // The estimate leaves out the markup, the names and the units: the whole document is checked too.
+    let document = unstructured(&xyz, &cells, &point_data, &cell_data, &[("TimeValue", frame.time)], encoding, &units);
+    if document.len() as u64 > most {
+        return Err(Error::Limit(format!("the frame's file would take more than {most} bytes")));
+    }
+    Ok(document)
+}
+
+fn array_of<'a>(name: &'a str, field: &'a crate::external::Field) -> Array<'a> {
+    Array { name, kind: Kind::Float64, components: usize::from(field.components), tuples: None, values: Values::F64(&field.values) }
 }
 
 /// The units of a file's arrays, as a comment.
@@ -476,6 +566,7 @@ fn base64(bytes: &[u8], out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn a_uniform_grid_writes_its_cells_as_image_data() {
@@ -511,6 +602,44 @@ mod tests {
         assert!(write_vti(&CellGrid { cells: [0, 1, 1], ..grid }, &[], &[], Encoding::Ascii, &[], u64::MAX).is_err());
         assert!(write_vti(&CellGrid { cells: [usize::MAX, 2, 1], ..grid }, &[], &[], Encoding::Ascii, &[], u64::MAX).is_err());
         assert!(write_vti(&CellGrid { spacing: f64::NAN, ..grid }, &[], &[], Encoding::Ascii, &[], u64::MAX).is_err());
+    }
+
+    /// Two triangles on their own copies of the shared edge, whose values differ there: written and
+    /// read back, the frame is the same, bit for bit in metres.
+    #[test]
+    fn an_imported_frame_writes_its_own_grid_and_arrays() {
+        use crate::external::{Cell, Field as Array, Grid};
+        let array = |components, values: &[f64]| Array { components, values: values.to_vec() };
+        let points = vec![[0.0; 3], [0.1, 0.0, 0.0], [0.0, 0.3, 0.0], [0.1, 0.0, 0.0], [0.1, 0.3, 0.0], [0.0, 0.3, 0.0]];
+        let cells = vec![Cell { vtk_type: 5, points: vec![0, 1, 2] }, Cell { vtk_type: 5, points: vec![3, 4, 5] }];
+        let frame = Frame {
+            time: 0.25,
+            displacement_unit: None,
+            grid: Grid { points, cells },
+            point_data: BTreeMap::from([
+                ("T <K>".to_string(), array(1, &[1.0, 2.0, 3.0, -2.0, 0.1, -3.0])),
+                ("node_label".to_string(), array(1, &[4294967295.0, 2.0, 3.0, 20.0, 40.0, 30.0])),
+            ]),
+            cell_data: BTreeMap::from([("p".to_string(), array(2, &[100.0, -0.0, 300.0, 1e-300]))]),
+        };
+        for encoding in [Encoding::Ascii, Encoding::Base64] {
+            let text = write_frame(&frame, encoding, u64::MAX).unwrap();
+            assert!(text.contains("Name=\"TimeValue\"") && text.contains("<!-- units: Points m -->"), "{text}");
+            assert_eq!(crate::vtu::read_with_unit(text.as_bytes(), 0.25, usize::MAX, None).unwrap(), frame);
+            assert!(matches!(write_frame(&frame, encoding, 100), Err(Error::Limit(_))));
+        }
+        // In millimetres the coordinates are written, and read back, in millimetres.
+        let mm = Unit::parse("mm").unwrap();
+        let frame = Frame { displacement_unit: Some(mm.clone()), ..frame };
+        let text = write_frame(&frame, Encoding::Ascii, u64::MAX).unwrap();
+        assert!(text.contains("<!-- units: Points mm -->"), "{text}");
+        let back = crate::vtu::read_with_unit(text.as_bytes(), 0.25, usize::MAX, Some(&mm)).unwrap();
+        assert_eq!((&back.point_data, &back.cell_data, &back.grid.cells), (&frame.point_data, &frame.cell_data, &frame.grid.cells));
+        for (a, b) in back.grid.points.iter().flatten().zip(frame.grid.points.iter().flatten()) {
+            assert!((a - b).abs() < 1e-15, "{a} {b}");
+        }
+        let wrong = Frame { cell_data: BTreeMap::from([("p".to_string(), array(1, &[1.0]))]), ..frame };
+        assert!(write_frame(&wrong, Encoding::Ascii, u64::MAX).is_err());
     }
 
     /// A model of one element of `kind` with nodes at its reference positions (labels from 1).
