@@ -79,13 +79,14 @@
 //! its nodes keep their mass and momentum, and its internal energy at that moment is reported.
 
 use fieldcraft_fem::beam::BeamForces;
-use fieldcraft_fem::constitutive::MaterialModel;
+use fieldcraft_fem::constitutive::{MaterialModel, PAIRS, Tangent, push_forward, sandwich};
 use fieldcraft_fem::material::stress;
 use fieldcraft_fem::plane::Theory;
 use fieldcraft_fem::plasticity::{Increment, PointState};
 use fieldcraft_fem::rotation::{self, IDENTITY, Mat3, Polar};
 use fieldcraft_fem::shell::{ExplicitShellResponse, ShellStress};
 use fieldcraft_fem::uniform::{Hex8, Quad4, Tet4, Tri3, UniformStrain};
+use fieldcraft_model::linalg::symmetric_eigen;
 use fieldcraft_model::{BulkViscosity, Hourglass, HourglassKind, StressRate};
 
 use crate::system::{Material, System};
@@ -634,8 +635,8 @@ fn solve_plane_stress_lambda(model: &MaterialModel, f: &mut Mat3, det2: f64, lam
 /// gives the stress of the nodal forces τ/`j` (`j` the element's own volume ratio, so the forces
 /// are ∫ τ ∇ₓN dV₀), the logarithmic strain is kept for output, and the stress work over the
 /// increment `d` (on the midpoint volume `volume`) is added to the element's energy. Returns the
-/// ratio of the tangent's largest normal stiffness (with the stress) to the material's
-/// small-strain one, at least 1, which scales the element's frequency bound.
+/// ratio of the tangent's largest normal stiffness in any direction (with the stress,
+/// [`stretched_stiffness`]) to the material's small-strain one, at least 1, which scales the element's frequency bound.
 #[allow(clippy::too_many_arguments)]
 fn hyperelastic(
     model: &MaterialModel,
@@ -670,9 +671,39 @@ fn hyperelastic(
     if let Some(e) = fieldcraft_fem::constitutive::logarithmic_strain(f) {
         es.strain = e;
     }
-    let normal = (0..3).map(|k| r.tangent[k][k]).fold(0.0, f64::max) / j;
-    let stress = es.point.stress.iter().fold(0.0f64, |m, s| m.max(s.abs()));
-    Ok(((normal + stress) / mat.stiffest).max(1.0))
+    Ok((stretched_stiffness(f, &r.tangent, &es.point.stress, j, &[0, 1, 2])? / mat.stiffest).max(1.0))
+}
+
+/// The stiffness along a fibre of a stretched material, at most: max over the unit vectors n of n⊗n : c : n⊗n, with
+/// c = `tangent`/`j` the spatial tangent, plus the largest of the Cauchy stress `stress`. Both are taken in the
+/// principal axes of B = F Fᵀ, which turn with the material, so the same stretch in another direction has the same
+/// stiffness. There n⊗n : c : n⊗n = Σ pᵢ pⱼ Mᵢⱼ and the terms of the coupling, with pᵢ = nᵢ² ≥ 0 of sum 1,
+/// Mᵢᵢ = cᵢᵢᵢᵢ and Mᵢⱼ = cᵢᵢⱼⱼ + 2 cᵢⱼᵢⱼ, so the largest M bounds the first. An isotropic material has no coupling of normal
+/// and shear in these axes; a fibrous one's is bounded with |2 nᵢ nⱼ| ≤ 1. `axes` are the directions the element
+/// strains in (in a plane, x and y: B's third axis is then z).
+fn stretched_stiffness(f: &Mat3, tangent: &Tangent, stress: &[f64; 6], j: f64, axes: &[usize]) -> Result<f64> {
+    let b: Mat3 = std::array::from_fn(|a| std::array::from_fn(|c| (0..3).map(|k| f[a][k] * f[c][k]).sum()));
+    // Of order one, so that the squares of a large stretch do not overflow.
+    let scale = b[0][0].max(b[1][1]).max(b[2][2]);
+    let (_, v) = symmetric_eigen(&b.map(|row| row.map(|x| x / scale)))
+        .ok_or_else(|| Error::Unstable("the principal axes of the stretch were not found".into()))?;
+    let turn: Mat3 = std::array::from_fn(|a| std::array::from_fn(|c| v[c][a]));
+    let c = sandwich(&push_forward(&turn), tangent);
+    let s = rotation::rotate(&turn, stress);
+    let inside: [bool; 6] = PAIRS.map(|(a, b)| axes.contains(&a) && axes.contains(&b));
+    let (mut normal, mut largest, mut across) = (0.0f64, 0.0f64, 0.0f64);
+    let mut coupling = [0.0f64; 3];
+    for (k, &(a, b)) in PAIRS.iter().enumerate().filter(|(k, _)| inside[*k]) {
+        largest = largest.max(s[k].abs());
+        normal = normal.max(if a == b { c[k][k] } else { c[a][b] + 2.0 * c[k][k] });
+        if a != b {
+            for (i, x) in coupling.iter_mut().enumerate().filter(|(i, _)| inside[*i]) {
+                *x += 2.0 * c[i][k].abs();
+            }
+            across += (k + 1..6).filter(|l| inside[*l]).map(|l| c[k][l].abs()).sum::<f64>();
+        }
+    }
+    Ok((normal + coupling.into_iter().fold(0.0, f64::max) + across) / j + largest)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,9 +733,8 @@ fn hyperelastic_plane(
     if let Some(e) = fieldcraft_fem::constitutive::logarithmic_strain(f) {
         es.strain = e;
     }
-    let normal = if axisym { r.tangent[0][0].max(r.tangent[1][1]).max(r.tangent[2][2]) } else { r.tangent[0][0].max(r.tangent[1][1]) } / j;
-    let stress = es.point.stress.iter().fold(0.0f64, |m, s| m.max(s.abs()));
-    Ok(((normal + stress) / stiffest).max(1.0))
+    let axes: &[usize] = if axisym { &[0, 1, 2] } else { &[0, 1] };
+    Ok((stretched_stiffness(f, &r.tangent, &es.point.stress, j, axes)? / stiffest).max(1.0))
 }
 
 /// The mechanical part of a strain increment: less the thermal strain increment `thermal` in
@@ -1751,13 +1781,44 @@ impl<const N: usize> Element<'_, N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, orthonormalize, spring_displacements, update_rotational_triads};
+    use super::{State, orthonormalize, spring_displacements, stretched_stiffness, update_rotational_triads};
     use crate::Error;
     use crate::system::System;
-    use fieldcraft_fem::rotation::{self, IDENTITY};
+    use fieldcraft_fem::constitutive::MaterialModel;
+    use fieldcraft_fem::rotation::{self, IDENTITY, Mat3};
     use fieldcraft_model::{
-        BeamProfile, BeamTheory, Elastic, ElementKind, ExplicitDynamic, Material, Model, Procedure, Section, SectionKind, Set, Step,
+        BeamProfile, BeamTheory, Elastic, ElementKind, ExplicitDynamic, Hyperelastic, Material, Model, Procedure, Section, SectionKind, Set, Step,
     };
+
+    /// The stable increment of a stretched material does not depend on how the part is turned: a foam pressed to half
+    /// its length, along x and then along directions between the axes, and the stiffness holds in every direction.
+    #[test]
+    fn a_turned_stretch_is_as_stiff() {
+        let foam = Hyperelastic::Foam { exponent: -8.0, second: None, third: None };
+        let model = MaterialModel::from_model(&Elastic::Isotropic { young: 2.0, poisson: 0.0 }, Some(&foam)).unwrap();
+        let stretch: Mat3 = [[0.5, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let bound = |f: &Mat3, axes: &[usize]| {
+            let r = model.response(f, None, &[], &mut []).unwrap();
+            let stiffness = stretched_stiffness(f, &r.tangent, &r.stress.map(|t| t / 0.5), 0.5, axes).unwrap();
+            (r, stiffness)
+        };
+        let space: &[usize] = &[0, 1, 2];
+        let eighth = std::f64::consts::FRAC_PI_4;
+        for (axes, angles) in
+            [(space, [0.3, -0.7, 0.4]), (space, [0.0, 0.0, eighth]), (&space[..2], [0.0, 0.0, eighth]), (&space[..2], [0.0, 0.0, 1.1])]
+        {
+            let (along, straight) = bound(&stretch, axes);
+            assert!(straight >= along.tangent[0][0] / 0.5 + 2.0 * along.stress[0].abs(), "{straight}");
+            let (r, turned) = bound(&rotation::mul(&rotation::exp_so3(angles), &stretch), axes);
+            assert!((turned / straight - 1.0).abs() < 1e-9, "{angles:?}: {turned} vs {straight}");
+            for k in 0..40 {
+                let (s, c) = (0.1 * f64::from(k)).sin_cos();
+                let e = [c * c, s * s, 0.0, 2.0 * s * c, 0.0, 0.0];
+                let along: f64 = (0..6).map(|a| (0..6).map(|b| e[a] * r.tangent[a][b] * e[b]).sum::<f64>()).sum();
+                assert!(along / 0.5 <= turned * (1.0 + 1e-12), "{angles:?}: {along}");
+            }
+        }
+    }
 
     #[test]
     fn orthonormalize_returns_none_on_degenerate_or_non_finite_matrix() {

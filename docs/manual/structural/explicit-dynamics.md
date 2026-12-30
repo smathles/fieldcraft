@@ -250,7 +250,7 @@ does not follow. Stretches of tens of percent are outside what it is made for.
 | Orthotropic elastic (engineering constants) | Hypoelastic in the polar frame; hex8 only (nodal-pressure tet4 refused) |
 | J2 plastic, bilinear isotropic or kinematic, table | Radial return (Simo & Hughes 1998, §3.3): linear hardening in closed form, a table segment by segment |
 | Johnson–Cook | σ_y = (A + B ε_pⁿ)(1 + C ln ε̇*)(1 − T*ᵐ), ε̇* = ε̇_p/ε̇₀ taken as at least 1, T* = (T − T_room)/(T_melt − T_room) clamped to [0, 1]; scalar Newton with bisection, at most 100 iterations |
-| Hyperelastic (neo-Hookean, Mooney–Rivlin, Yeoh, Gent, Arruda–Boyce) | Total form on the shared finite-strain material point |
+| Hyperelastic (neo-Hookean, Mooney–Rivlin, Yeoh, Gent, Arruda–Boyce, foam) | Total form on the shared finite-strain material point |
 
 **Adiabatic heating.** With a `specific_heat`, plastic work heats a Johnson–Cook material,
 ΔT = χ q Δε_p / (ρ c_p), χ the Taylor–Quinney fraction; the temperature used is that at the start
@@ -278,7 +278,8 @@ takes the isochoric stress of its own F and the average nodal pressure of a deco
 Bonet & Burton 1998 at finite strain), which does not lock when the material is nearly
 incompressible. (Averaging J into an F-bar was unstable on the Kuhn mesh of the tests.) The stable
 increment follows the tangent: each element's frequency bound is scaled by the ratio of its
-tangent's largest normal stiffness, plus the stress, to the small-strain one. Logarithmic strain is
+tangent's largest normal stiffness in any direction (bounded in the principal axes of the stretch, so
+it does not depend on how the part is turned), plus the stress, to the small-strain one. Logarithmic strain is
 the strain output.
 
 **Thermal strain.** A step's temperature loads strain the solid and 2D elements: each element's mean nodal
